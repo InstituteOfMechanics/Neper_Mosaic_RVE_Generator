@@ -182,27 +182,21 @@ class ModelGeometry():
 
         gmsh.model.occ.synchronize()
 
+    def group_tags(self):
+        """
+        Map each highest-dimensional entity tag to its physical group tag.
+
+        The group tag is the tag of the "original" entity (before copying).
+
+        Returns
+        -------
+        dict[int, int]
+
+        """
         highest_dim_tags = self.volume_tags if self.dim == 3 else self.surface_tags
         num_entities = len(highest_dim_tags)
-
-        for tag in highest_dim_tags:
-            # group tag corresponds to the "original" entity tag (before copying)
-            group_tag = tag - self.index*num_entities
-
-            existing_groups = [
-                tag for (dim, tag) in gmsh.model.getPhysicalGroups(dim=self.dim)]
-
-            if group_tag in existing_groups:
-                tags = gmsh.model.getEntitiesForPhysicalGroup(
-                    self.dim, group_tag)
-                gmsh.model.removePhysicalGroups([(self.dim, group_tag)])
-                updated_tags = np.hstack((tags, tag))
-            else:
-                updated_tags = [tag]
-
-            gmsh.model.addPhysicalGroup(self.dim, updated_tags, group_tag)
-
-        gmsh.model.occ.synchronize()
+        return {int(tag): int(tag - self.index*num_entities)
+                for tag in highest_dim_tags}
 
     @staticmethod
     def sort_curve_loop(line_tags, all_line_tags, all_line_boundaries):
@@ -387,6 +381,11 @@ def setup_logger(verbose):
     # errors should be excluded from stdout
     stdout_handler.addFilter(lambda record: record.levelno < logging.ERROR)
 
+    # remove handlers from earlier calls, otherwise every message is printed
+    # once per previous call of main()
+    for handler in list(LOGGER.handlers):
+        LOGGER.removeHandler(handler)
+
     LOGGER.addHandler(stdout_handler)
     LOGGER.addHandler(stderr_handler)
     
@@ -459,6 +458,8 @@ def create_geometry_tiling(mg, x0=0.0, y0=0.0, z0=0.0):
     else:
         translations = product((0, -rx, rx), (0, -ry, ry))
 
+    group_members = defaultdict(list)
+
     # create copies in x, y (z) directions
     for index, translation in enumerate(translations):
         if mg.dim == 3:
@@ -467,8 +468,16 @@ def create_geometry_tiling(mg, x0=0.0, y0=0.0, z0=0.0):
             dx, dy = translation
             dz = 0
 
-        mg.copy(index=index, dx=x0+dx, dy=y0+dy, dz=z0+dz).to_occ()
+        mg_copy = mg.copy(index=index, dx=x0+dx, dy=y0+dy, dz=z0+dz)
+        mg_copy.to_occ()
+        for tag, group_tag in mg_copy.group_tags().items():
+            group_members[group_tag].append(tag)
         LOGGER.info(f"Loaded model copy with index {index}.")
+
+    # create every physical group exactly once. Removing and re-adding single
+    # groups corrupts gmsh's memory (crash in gmsh.finalize()).
+    for group_tag, tags in sorted(group_members.items()):
+        gmsh.model.addPhysicalGroup(mg.dim, tags, group_tag)
         
 
 def trim_to_rectilinear_domain(dim, rx, ry, rz):
@@ -552,6 +561,66 @@ def trim_to_rectilinear_domain(dim, rx, ry, rz):
                 f"{' x '.join([str(l) for l in edge_lengths])}.")
 
 
+def set_periodic_mesh_constraints(dim, rx, ry, rz, tol=1e-6):
+    """
+    Make the mesh periodic on opposite faces (3d) or edges (2d) of the domain.
+
+    Every boundary entity on the min face is matched to the entity on the max
+    face whose bounding box is the same after translation by the period.
+
+    Parameters
+    ----------
+    dim : int
+        Dimension of the model.
+    rx, ry, rz : float
+        Domain size in x, y, z direction.
+    tol : float, optional
+        Tolerance for matching bounding boxes. Default: 1e-6.
+
+    Returns
+    -------
+    None
+
+    """
+    bdim = dim - 1
+    sizes = (rx, ry, rz)
+
+    for axis in range(dim):
+        shift = [0.0, 0.0, 0.0]
+        shift[axis] = sizes[axis]
+
+        lo = [-tol, -tol, -tol]
+        hi = [s + tol for s in sizes]
+        hi[axis] = tol
+        masters = gmsh.model.getEntitiesInBoundingBox(*lo, *hi, dim=bdim)
+
+        for (_, mtag) in masters:
+            xmin, ymin, zmin, xmax, ymax, zmax = gmsh.model.getBoundingBox(
+                bdim, mtag)
+            candidates = gmsh.model.getEntitiesInBoundingBox(
+                xmin - tol + shift[0], ymin - tol + shift[1],
+                zmin - tol + shift[2], xmax + tol + shift[0],
+                ymax + tol + shift[1], zmax + tol + shift[2], dim=bdim)
+
+            for (_, stag) in candidates:
+                sbox = np.array(gmsh.model.getBoundingBox(bdim, stag))
+                mbox = np.array([xmin, ymin, zmin, xmax, ymax, zmax])
+                if np.allclose(sbox, mbox + np.tile(shift, 2), atol=tol):
+                    affine = [1, 0, 0, shift[0],
+                              0, 1, 0, shift[1],
+                              0, 0, 1, shift[2],
+                              0, 0, 0, 1]
+                    gmsh.model.mesh.setPeriodic(bdim, [stag], [mtag], affine)
+                    break
+            else:
+                msg = (f"No periodic partner found for boundary entity "
+                       f"({bdim}, {mtag}) in direction {'xyz'[axis]}.")
+                LOGGER.error(msg)
+                raise RuntimeError(msg)
+
+    LOGGER.info("Set periodic mesh constraints on the domain boundary.")
+
+
 def load_rectilinear_geometry(input_file,
                               box_x_position=0.0,
                               box_y_position=0.0,
@@ -590,6 +659,8 @@ def load_rectilinear_geometry(input_file,
                                rx,
                                ry,
                                rz)
+
+    set_periodic_mesh_constraints(model_geometry.dim, rx, ry, rz)
     
 
 def main(input_file,
@@ -631,10 +702,10 @@ def main(input_file,
         Whether to show (extensive) logging information from gmsh.
         Default: False.
     ciGen : bool, optional
-		Whether to save .msh files in a format compatible with ciGen
-		(i.e. file format version 2.2). Only has an effect when at least
-		one .msh output file is specified. Default: False.
-		
+        Whether to save .msh files in a format compatible with ciGen
+        (i.e. file format version 2.2). Only has an effect when at least
+        one .msh output file is specified. Default: False.
+        
     Returns
     -------
     None
@@ -659,52 +730,54 @@ def main(input_file,
 
     gmsh.initialize()
 
-    gmsh.option.setNumber("General.Terminal", int(show_gmsh_output))
+    try:
+        gmsh.option.setNumber("General.Terminal", int(show_gmsh_output))
 
-    load_rectilinear_geometry(input_file,
-                              box_x_position=box_x_position,
-                              box_y_position=box_y_position,
-                              box_z_position=box_z_position)
+        load_rectilinear_geometry(input_file,
+                                  box_x_position=box_x_position,
+                                  box_y_position=box_y_position,
+                                  box_z_position=box_z_position)
 
-    dim = gmsh.model.getDimension()
+        dim = gmsh.model.getDimension()
     
-    gmsh.option.setNumber("Mesh.MeshSizeExtendFromBoundary", 0)
-    gmsh.option.setNumber("Mesh.MeshSizeFromPoints", 0)
-    gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 0)
+        gmsh.option.setNumber("Mesh.MeshSizeExtendFromBoundary", 0)
+        gmsh.option.setNumber("Mesh.MeshSizeFromPoints", 0)
+        gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 0)
 
-    gmsh.option.setNumber("Mesh.MeshSizeMin", element_size)
-    gmsh.option.setNumber("Mesh.MeshSizeMax", element_size)
+        gmsh.option.setNumber("Mesh.MeshSizeMin", element_size)
+        gmsh.option.setNumber("Mesh.MeshSizeMax", element_size)
     
-    gmsh.model.mesh.generate(dim)
+        gmsh.model.mesh.generate(dim)
     
-    if ciGen:
-        gmsh.option.setNumber("Mesh.Format", 2) 
-        gmsh.option.setNumber("Mesh.MshFileVersion", 2.2)
+        if ciGen:
+            # the output format is chosen from the file extension in gmsh.write();
+            # only the .msh version needs to be set here
+            gmsh.option.setNumber("Mesh.MshFileVersion", 2.2)
 
 
-    for file in output_files:
-        # make sure the output directory exists
-        file_path = Path(file)
-        file_path.resolve().parent.mkdir(exist_ok=True)
+        for file in output_files:
+            # make sure the output directory exists
+            file_path = Path(file)
+            file_path.resolve().parent.mkdir(parents=True, exist_ok=True)
         
-        gmsh.write(str(file))
+            gmsh.write(str(file))
 
-    if show_gui:
-        if dim == 3:
-            gmsh.option.setNumber("Mesh.SurfaceEdges", 0)
-            gmsh.option.setNumber("Mesh.SurfaceFaces", 0)
+        if show_gui:
+            if dim == 3:
+                gmsh.option.setNumber("Mesh.SurfaceEdges", 0)
+                gmsh.option.setNumber("Mesh.SurfaceFaces", 0)
 
-            gmsh.option.setNumber("Mesh.VolumeEdges", 1)
-            gmsh.option.setNumber("Mesh.VolumeFaces", 1)
-        else:
-            gmsh.option.setNumber("Mesh.SurfaceEdges", 1)
-            gmsh.option.setNumber("Mesh.SurfaceFaces", 1)
+                gmsh.option.setNumber("Mesh.VolumeEdges", 1)
+                gmsh.option.setNumber("Mesh.VolumeFaces", 1)
+            else:
+                gmsh.option.setNumber("Mesh.SurfaceEdges", 1)
+                gmsh.option.setNumber("Mesh.SurfaceFaces", 1)
 
-            gmsh.option.setNumber("Mesh.VolumeEdges", 0)
-            gmsh.option.setNumber("Mesh.VolumeFaces", 0)
+                gmsh.option.setNumber("Mesh.VolumeEdges", 0)
+                gmsh.option.setNumber("Mesh.VolumeFaces", 0)
 
-        gmsh.option.setNumber("Mesh.ColorCarousel", 2)
+            gmsh.option.setNumber("Mesh.ColorCarousel", 2)
 
-        gmsh.fltk.run()
-
-    gmsh.finalize()
+            gmsh.fltk.run()
+    finally:
+        gmsh.finalize()
