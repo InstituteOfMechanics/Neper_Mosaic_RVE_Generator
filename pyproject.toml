@@ -15,6 +15,8 @@ readme = "README.md"
 requires-python = ">=3.7"
 dependencies = [
     "numpy",
-    "gmsh>4.12",
-    "pytest"
+    "gmsh>=4.12",
 ]
+
+[project.optional-dependencies]
+test = ["pytest"]

@@ -38,7 +38,7 @@ The following options are available:
 | `--help`               | `-h`       | show help message and options                      |
 | `--verbose`            | `-v`       | increase output verbosity                          |
 | `--show_gui`           |            | open gmsh GUI after importing the model            |
-| `--show_gmsh`          |            | display gmsh output in the terminal                |
+| `--show_gmsh_output`   |            | display gmsh output in the terminal                |
 | `--ciGen`              |            | store .msh files in a format compatible with ciGen |
 | `--box_x_position`     | `-x0`      | x-translation of the rectilinear domain            |
 | `--box_y_position`     | `-y0`      | y-translation of the rectilinear domain            |
@@ -68,7 +68,7 @@ from neper_mosaic import load_rectilinear_geometry
 gmsh.initialize()
 
 # use mosaic to load a model created by Neper into OCC and create a rectilinear version
-load_rectilinear_domain("input_file.geo")
+load_rectilinear_geometry("input_file.geo")
 
 # then we can use the gmsh API or even the GUI to manipulate the result
 gmsh.fltk.run()
@@ -88,7 +88,7 @@ Mosaic comes in some examples to demonstrate the usage. Check them out in the ex
 
 ## Tests
 
-Mosaic comes with a few tests for pytest, which can be found in the directory `Test`.
+Mosaic comes with a few tests for pytest, which can be found in the directory `test`.
 
 ## Support
 

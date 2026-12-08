@@ -565,8 +565,9 @@ def set_periodic_mesh_constraints(dim, rx, ry, rz, tol=1e-6):
     """
     Make the mesh periodic on opposite faces (3d) or edges (2d) of the domain.
 
-    Every boundary entity on the min face is matched to the entity on the max
-    face whose bounding box is the same after translation by the period.
+    Boundary entities are selected and paired by their center of mass and
+    their mass (area/length). Bounding boxes are not used, because OCC pads
+    them by an unpredictable amount, which made faces slip through.
 
     Parameters
     ----------
@@ -575,7 +576,7 @@ def set_periodic_mesh_constraints(dim, rx, ry, rz, tol=1e-6):
     rx, ry, rz : float
         Domain size in x, y, z direction.
     tol : float, optional
-        Tolerance for matching bounding boxes. Default: 1e-6.
+        Tolerance for matching positions and masses. Default: 1e-6.
 
     Returns
     -------
@@ -583,42 +584,62 @@ def set_periodic_mesh_constraints(dim, rx, ry, rz, tol=1e-6):
 
     """
     bdim = dim - 1
-    sizes = (rx, ry, rz)
+    sizes = np.array((rx, ry, rz))
+
+    # center of mass and mass of all boundary candidates
+    props = {}
+    for (_, tag) in gmsh.model.getEntities(bdim):
+        com = np.array(gmsh.model.occ.getCenterOfMass(bdim, tag))
+        mass = gmsh.model.occ.getMass(bdim, tag)
+        props[tag] = (com, mass)
+
+    def on_plane(tag, axis, value):
+        # the entity is flat in this direction and sits on the plane
+        bbox = gmsh.model.getBoundingBox(bdim, tag)
+        flat = bbox[axis + 3] - bbox[axis] < 1e-3 * sizes[axis]
+        return flat and abs(props[tag][0][axis] - value) < tol
 
     for axis in range(dim):
-        shift = [0.0, 0.0, 0.0]
+        shift = np.zeros(3)
         shift[axis] = sizes[axis]
 
-        lo = [-tol, -tol, -tol]
-        hi = [s + tol for s in sizes]
-        hi[axis] = tol
-        masters = gmsh.model.getEntitiesInBoundingBox(*lo, *hi, dim=bdim)
+        masters = [t for t in props if on_plane(t, axis, 0.0)]
+        slaves = [t for t in props if on_plane(t, axis, sizes[axis])]
 
-        for (_, mtag) in masters:
-            xmin, ymin, zmin, xmax, ymax, zmax = gmsh.model.getBoundingBox(
-                bdim, mtag)
-            candidates = gmsh.model.getEntitiesInBoundingBox(
-                xmin - tol + shift[0], ymin - tol + shift[1],
-                zmin - tol + shift[2], xmax + tol + shift[0],
-                ymax + tol + shift[1], zmax + tol + shift[2], dim=bdim)
+        if len(masters) != len(slaves):
+            msg = (f"Different number of boundary entities on the min "
+                   f"({len(masters)}) and max ({len(slaves)}) side in "
+                   f"direction {'xyz'[axis]}.")
+            LOGGER.error(msg)
+            raise RuntimeError(msg)
 
-            for (_, stag) in candidates:
-                sbox = np.array(gmsh.model.getBoundingBox(bdim, stag))
-                mbox = np.array([xmin, ymin, zmin, xmax, ymax, zmax])
-                if np.allclose(sbox, mbox + np.tile(shift, 2), atol=tol):
-                    affine = [1, 0, 0, shift[0],
-                              0, 1, 0, shift[1],
-                              0, 0, 1, shift[2],
-                              0, 0, 0, 1]
-                    gmsh.model.mesh.setPeriodic(bdim, [stag], [mtag], affine)
+        affine = [1, 0, 0, shift[0],
+                  0, 1, 0, shift[1],
+                  0, 0, 1, shift[2],
+                  0, 0, 0, 1]
+
+        unmatched = set(slaves)
+        for mtag in masters:
+            mcom, mmass = props[mtag]
+            partner = None
+            for stag in unmatched:
+                scom, smass = props[stag]
+                if (np.allclose(scom, mcom + shift, atol=tol)
+                        and np.isclose(smass, mmass, rtol=1e-6, atol=tol)):
+                    partner = stag
                     break
-            else:
+
+            if partner is None:
                 msg = (f"No periodic partner found for boundary entity "
                        f"({bdim}, {mtag}) in direction {'xyz'[axis]}.")
                 LOGGER.error(msg)
                 raise RuntimeError(msg)
 
-    LOGGER.info("Set periodic mesh constraints on the domain boundary.")
+            unmatched.remove(partner)
+            gmsh.model.mesh.setPeriodic(bdim, [partner], [mtag], affine)
+
+        LOGGER.info(f"Paired {len(masters)} boundary entities in direction "
+                    f"{'xyz'[axis]}.")
 
 
 def load_rectilinear_geometry(input_file,
