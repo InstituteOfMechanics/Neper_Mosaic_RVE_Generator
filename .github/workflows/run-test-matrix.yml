@@ -29,7 +29,7 @@ jobs:
         sudo apt-get -y install libglu1 libxcursor-dev libxft2 libxinerama1 libfltk1.3-dev libfreetype6-dev libgl1-mesa-dev libocct-foundation-dev libocct-data-exchange-dev 
         python -m pip install --upgrade pip
         python -m pip install gmsh==${{ matrix.gmsh-version }}
-        python -m pip install .
+        python -m pip install ".[test]"
     - name: Test with pytest
       run: |
         cd test
